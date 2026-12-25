@@ -1,0 +1,197 @@
+# Plain manifests. Replace ACR_LOGIN_SERVER / hostnames; create the Secret out-of-band (see secrets.example.yaml).
+#   kubectl apply -f deploy/k8s/namespace.yaml -f deploy/k8s/laplacedb.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: laplacedb-config, namespace: laplacedb }
+data:
+  ENGINE_STUB: "false"
+  ENGINE_ADDR: coordinator:50051
+  ENGINE_PG_PORT: "5433"
+  ENGINE_PG_HOST: db.laplacedb.example.com   # DNS of the coordinator LoadBalancer
+  UPLOAD_DIR: /uploads
+  CORS_ORIGIN: https://laplacedb.example.com
+  COOKIE_SECURE: "true"
+  LDB_WORKERS: worker-0.worker:50051,worker-1.worker:50051
+---
+# Headless service for stable worker DNS (worker-0.worker, worker-1.worker)
+apiVersion: v1
+kind: Service
+metadata: { name: worker, namespace: laplacedb }
+spec:
+  clusterIP: None
+  selector: { app: worker }
+  ports:
+    - { name: grpc, port: 50051 }
+    - { name: metrics, port: 9187 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: worker, namespace: laplacedb }
+spec:
+  serviceName: worker
+  replicas: 2
+  selector: { matchLabels: { app: worker } }
+  template:
+    metadata:
+      labels: { app: worker }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9187", prometheus.io/path: /metrics }
+    spec:
+      securityContext: { fsGroup: 10001 }
+      containers:
+        - name: worker
+          image: ACR_LOGIN_SERVER/laplacedb/engine:latest
+          args: ["--role", "worker", "--data-dir", "/data"]
+          env:
+            - { name: LDB_ENGINE_KEY, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: ENGINE_KEY } } }
+          ports: [{ containerPort: 50051, name: grpc }, { containerPort: 9187, name: metrics }]
+          readinessProbe: { httpGet: { path: /healthz, port: 9187 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 9187 }, initialDelaySeconds: 15, periodSeconds: 10 }
+          volumeMounts: [{ name: data, mountPath: /data }]
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 20Gi } }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: coordinator, namespace: laplacedb }
+spec:
+  serviceName: coordinator
+  replicas: 1
+  selector: { matchLabels: { app: coordinator } }
+  template:
+    metadata:
+      labels: { app: coordinator }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "9187", prometheus.io/path: /metrics }
+    spec:
+      securityContext: { fsGroup: 10001 }
+      containers:
+        - name: coordinator
+          image: ACR_LOGIN_SERVER/laplacedb/engine:latest
+          args: ["--role", "coordinator", "--data-dir", "/data", "--import-root", "/uploads"]
+          env:
+            - { name: LDB_ENGINE_KEY, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: ENGINE_KEY } } }
+            - { name: LDB_WORKERS, valueFrom: { configMapKeyRef: { name: laplacedb-config, key: LDB_WORKERS } } }
+          ports:
+            - { containerPort: 5433, name: pg }
+            - { containerPort: 50051, name: grpc }
+            - { containerPort: 9187, name: metrics }
+          readinessProbe: { httpGet: { path: /healthz, port: 9187 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 9187 }, initialDelaySeconds: 15, periodSeconds: 10 }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: uploads, mountPath: /uploads, readOnly: true }
+      volumes:
+        - name: uploads
+          persistentVolumeClaim: { claimName: uploads }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 20Gi } }
+---
+# Shared uploads: control-plane writes, coordinator reads (needs an RWX class, e.g. azurefile-csi on AKS).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: uploads, namespace: laplacedb }
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: azurefile-csi
+  resources: { requests: { storage: 20Gi } }
+---
+# In-cluster gRPC + metrics
+apiVersion: v1
+kind: Service
+metadata: { name: coordinator, namespace: laplacedb }
+spec:
+  selector: { app: coordinator }
+  ports:
+    - { name: grpc, port: 50051 }
+    - { name: metrics, port: 9187 }
+---
+# Public PostgreSQL wire protocol for analysts (psql)
+apiVersion: v1
+kind: Service
+metadata: { name: coordinator-pg, namespace: laplacedb }
+spec:
+  type: LoadBalancer
+  selector: { app: coordinator }
+  ports: [{ name: pg, port: 5433, targetPort: 5433 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: control-plane, namespace: laplacedb }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: control-plane } }
+  template:
+    metadata:
+      labels: { app: control-plane }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "3000", prometheus.io/path: /metrics }
+    spec:
+      securityContext: { fsGroup: 1000 }
+      containers:
+        - name: control-plane
+          image: ACR_LOGIN_SERVER/laplacedb/control-plane:latest
+          envFrom: [{ configMapRef: { name: laplacedb-config } }]
+          env:
+            - { name: ENGINE_KEY, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: ENGINE_KEY } } }
+            - { name: JWT_ACCESS_SECRET, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: JWT_ACCESS_SECRET } } }
+            - { name: ADMIN_EMAIL, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: ADMIN_EMAIL } } }
+            - { name: ADMIN_PASSWORD, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: ADMIN_PASSWORD } } }
+            - { name: DATABASE_URL, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: DATABASE_URL } } }
+            - { name: MIGRATE_DATABASE_URL, valueFrom: { secretKeyRef: { name: laplacedb-secrets, key: MIGRATE_DATABASE_URL } } }
+          ports: [{ containerPort: 3000, name: http }]
+          readinessProbe: { httpGet: { path: /api/config, port: 3000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /api/config, port: 3000 }, initialDelaySeconds: 30, periodSeconds: 10 }
+          volumeMounts: [{ name: uploads, mountPath: /uploads }]
+      volumes:
+        - name: uploads
+          persistentVolumeClaim: { claimName: uploads }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: control-plane, namespace: laplacedb }
+spec:
+  selector: { app: control-plane }
+  ports: [{ name: http, port: 3000 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: console, namespace: laplacedb }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: console } }
+  template:
+    metadata: { labels: { app: console } }
+    spec:
+      containers:
+        - name: console
+          image: ACR_LOGIN_SERVER/laplacedb/console:latest
+          ports: [{ containerPort: 80, name: http }]
+          readinessProbe: { httpGet: { path: /, port: 80 } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: console, namespace: laplacedb }
+spec:
+  selector: { app: console }
+  ports: [{ name: http, port: 80 }]
+---
+# The console image's nginx already proxies /api and /ws to the control-plane Service, so one rule is enough.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: laplacedb
+  namespace: laplacedb
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 512m
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: laplacedb.example.com
+      http:
+        paths:
+          - { path: /, pathType: Prefix, backend: { service: { name: console, port: { number: 80 } } } }

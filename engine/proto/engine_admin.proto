@@ -1,0 +1,225 @@
+// EngineAdmin: control plane (NestJS) ↔ LaplaceDB coordinator. SPEC §10.
+// Authentication: every call carries metadata `x-engine-key: <shared secret>`.
+// Budgets are integers: ε × 10⁶ (micro), δ × 10¹² (pico).
+syntax = "proto3";
+
+package laplacedb.v1;
+
+service EngineAdmin {
+  rpc CreateDataset(CreateDatasetRequest) returns (CreateDatasetResponse);
+  rpc InferSchema(InferSchemaRequest) returns (InferSchemaResponse);
+  // Registers / replaces a table definition (schema + privacy metadata) and starts the import.
+  rpc StartImport(StartImportRequest) returns (ImportJob);
+  rpc GetImportStatus(ImportJobId) returns (ImportJob);
+  rpc PushAuth(AuthSnapshot) returns (Ack);
+  rpc PushPolicy(PolicySnapshot) returns (Ack);
+  rpc GrantApproval(Approval) returns (Ack);
+  rpc ExecuteQuery(QueryRequest) returns (QueryResponse);
+  rpc ExplainPrivacy(QueryRequest) returns (ExplainResponse);
+  rpc GetBudget(DatasetRef) returns (Budget);
+  rpc ClusterStatus(Empty) returns (ClusterStatusResponse);
+  // Server-streaming audit events, resumable: events with seq > after_seq, then live.
+  rpc StreamEvents(EventsRequest) returns (stream EngineEvent);
+}
+
+message Empty {}
+message Ack { bool ok = 1; }
+message DatasetRef { uint64 dataset_id = 1; }
+
+enum ColumnType {
+  COLUMN_TYPE_UNSPECIFIED = 0;
+  BOOL = 1;
+  INT64 = 2;
+  FLOAT64 = 3;
+  STRING = 4;
+  DATE = 5;
+}
+
+// A literal value; dates as "YYYY-MM-DD" in string_value with type DATE known from context.
+message Value {
+  oneof kind {
+    bool is_null = 1;
+    bool bool_value = 2;
+    int64 int_value = 3;
+    double double_value = 4;
+    string string_value = 5;
+  }
+}
+
+message CreateDatasetRequest {
+  string name = 1;              // lower-case identifier, = PostgreSQL database name
+  string privacy_unit = 2;      // column name, e.g. patient_id
+  uint64 epsilon_total_micro = 3;
+  uint64 delta_total_pico = 4;
+  uint32 shard_count = 5;
+  double float_granularity = 6; // default 0.01
+}
+message CreateDatasetResponse { uint64 dataset_id = 1; }
+
+message InferSchemaRequest {
+  string source_uri = 1;        // file:///abs/path.csv or https://<account>.blob.core.windows.net/...?<SAS>
+  uint32 sample_rows = 2;       // default 1000
+}
+message ColumnSpec {
+  string name = 1;
+  ColumnType type = 2;
+  bool is_privacy_unit = 3;
+  optional double lower_bound = 4;
+  optional double upper_bound = 5;
+  repeated Value public_domain = 6;  // empty = no public domain
+}
+message InferSchemaResponse { repeated ColumnSpec columns = 1; }
+
+message StartImportRequest {
+  uint64 dataset_id = 1;
+  string table = 2;
+  string source_uri = 3;
+  repeated ColumnSpec columns = 4;   // in CSV header order
+}
+message ImportJobId { string job_id = 1; }
+message ImportJob {
+  string job_id = 1;
+  uint64 dataset_id = 2;
+  string table = 3;
+  enum State { STATE_UNSPECIFIED = 0; PENDING = 1; RUNNING = 2; DONE = 3; FAILED = 4; }
+  State state = 4;
+  uint64 bytes_read = 5;
+  uint64 rows_imported = 6;
+  uint64 rows_rejected = 7;
+  repeated string errors = 8;      // first rejection reasons / failure message
+}
+
+message AuthSnapshot {
+  uint64 version = 1;              // monotonically increasing; stale snapshots are ignored
+  message Token {
+    string token_sha256_hex = 1;   // sha256 of the full token string
+    string user_id = 2;
+    string user_name = 3;
+    int64 expires_at_unix = 4;
+  }
+  repeated Token tokens = 2;
+  message Grant {
+    string user_id = 1;
+    repeated uint64 dataset_ids = 2;
+  }
+  repeated Grant grants = 3;
+}
+
+message PolicySnapshot {
+  uint64 dataset_id = 1;
+  uint64 version = 2;
+  uint64 max_epsilon_micro = 3;
+  uint64 auto_approve_epsilon_micro = 4;
+  uint64 default_epsilon_micro = 5;
+  uint64 default_delta_pico = 6;
+  uint32 max_groups = 7;
+  uint32 max_rows = 8;
+}
+
+message Approval {
+  string approval_id = 1;
+  uint64 dataset_id = 2;
+  string user_id = 3;
+  string sql_hash = 4;             // as reported by the engine in APPROVAL_REQUESTED / LDB03
+  int64 expires_at_unix = 5;
+}
+
+message QueryRequest {
+  string user_id = 1;              // authenticated by the control plane
+  uint64 dataset_id = 2;
+  string sql = 3;
+  map<string, string> settings = 4;  // laplace.epsilon, laplace.delta, laplace.approval, ...
+}
+
+message ResultColumn {
+  string name = 1;
+  ColumnType type = 2;
+}
+message Row { repeated Value values = 1; }
+
+message Error {
+  string sqlstate = 1;             // LDB01..LDB05 or a PostgreSQL code
+  string message = 2;
+  string hint = 3;
+  string approval_id = 4;          // set for LDB03
+  string sql_hash = 5;             // set for LDB03
+}
+
+message Mechanism {
+  string mechanism = 1;            // "discrete laplace" | "laplace threshold"
+  string aggregate = 2;            // canonical SQL of the aggregate + part
+  uint64 sensitivity = 3;
+  uint64 epsilon_micro = 4;
+  uint64 delta_pico = 5;
+  double noise_scale = 6;
+  double ci95 = 7;                 // half-width in output units
+  int32 output_column = 8;         // index of the result column it applies to, -1 if none
+}
+
+message QueryResponse {
+  string query_id = 1;
+  repeated ResultColumn columns = 2;
+  repeated Row rows = 3;
+  repeated Mechanism mechanisms = 4;  // to show ± CI95 per column
+  uint64 epsilon_spent_micro = 5;
+  uint64 delta_spent_pico = 6;
+  uint64 epsilon_remaining_micro = 7;
+  repeated string notices = 8;
+  Error error = 9;                 // set instead of rows when the query failed
+}
+
+message ExplainResponse {
+  repeated Mechanism mechanisms = 1;
+  uint64 epsilon_cost_micro = 2;
+  uint64 delta_cost_pico = 3;
+  uint64 epsilon_remaining_micro = 4;
+  uint64 delta_remaining_pico = 5;
+  bool requires_approval = 6;
+  string sql_hash = 7;
+  int64 selection_threshold = 8;   // tau, 0 if no threshold selection
+  Error error = 9;
+}
+
+message Budget {
+  uint64 dataset_id = 1;
+  uint64 epsilon_total_micro = 2;
+  uint64 epsilon_spent_micro = 3;
+  uint64 epsilon_reserved_micro = 4;
+  uint64 delta_total_pico = 5;
+  uint64 delta_spent_pico = 6;
+}
+
+message ClusterStatusResponse {
+  message Node {
+    string id = 1;
+    string role = 2;               // coordinator | worker
+    string address = 3;
+    bool up = 4;
+    repeated uint32 shards = 5;
+    int64 last_seen_unix_ms = 6;
+  }
+  repeated Node nodes = 1;
+  uint64 datasets = 2;
+  uint64 queries_total = 3;
+}
+
+message EventsRequest { uint64 after_seq = 1; }
+
+message EngineEvent {
+  uint64 seq = 1;
+  int64 ts_unix_ms = 2;
+  string type = 3;                 // QUERY_EXECUTED, QUERY_REJECTED, QUERY_FAILED, APPROVAL_REQUESTED, APPROVAL_USED, IMPORT_PROGRESS
+  string query_id = 4;
+  string user_id = 5;
+  uint64 dataset_id = 6;
+  string sql = 7;
+  string sql_hash = 8;
+  uint64 epsilon_micro = 9;
+  uint64 delta_pico = 10;
+  string sqlstate = 11;
+  string message = 12;
+  string approval_id = 13;
+  int64 duration_ms = 14;
+  string import_job_id = 15;
+  uint64 rows = 16;
+}

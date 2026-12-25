@@ -1,0 +1,122 @@
+# LaplaceDB local stack. Run from this directory:  docker compose up -d --build
+# Dev-only credentials come from .env (see .env.example).
+name: laplacedb
+
+x-engine-env: &engine-env
+  LDB_ENGINE_KEY: ${ENGINE_KEY:-dev-engine-key}
+  LDB_METRICS_PORT: "9187"
+  LDB_WORKERS: worker1:50051,worker2:50051
+
+services:
+  postgres:
+    restart: unless-stopped
+    image: postgres:17
+    environment:
+      POSTGRES_DB: laplacedb
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ldb-dev-postgres}
+      LDB_APP_PASSWORD: ${LDB_APP_PASSWORD:-ldb-dev-app}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init-ldb-app.sh:/docker-entrypoint-initdb.d/10-ldb-app.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d laplacedb"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  worker1:
+    restart: unless-stopped
+    build: { context: .., dockerfile: deploy/docker/engine.Dockerfile }
+    image: laplacedb/engine:dev
+    command: ["--role", "worker", "--data-dir", "/data", "--node-id", "worker1"]
+    environment: &worker-env
+      LDB_ENGINE_KEY: ${ENGINE_KEY:-dev-engine-key}
+      LDB_METRICS_PORT: "9187"
+    volumes: ["worker1-data:/data"]
+  worker2:
+    restart: unless-stopped
+    image: laplacedb/engine:dev   # built once by worker1
+    pull_policy: never
+    command: ["--role", "worker", "--data-dir", "/data", "--node-id", "worker2"]
+    environment: *worker-env
+    volumes: ["worker2-data:/data"]
+
+  coordinator:
+    restart: unless-stopped
+    image: laplacedb/engine:dev
+    pull_policy: never
+    command: ["--role", "coordinator", "--data-dir", "/data", "--import-root", "/uploads"]
+    environment: *engine-env
+    ports:
+      - "${PG_ENGINE_PORT:-15433}:5433"   # PostgreSQL wire protocol (psql)
+      - "${GRPC_PORT:-15051}:50051"
+    volumes:
+      - coordinator-data:/data
+      - uploads:/uploads:ro
+    depends_on: [worker1, worker2]
+
+  control-plane:
+    restart: unless-stopped
+    build: { context: .., dockerfile: deploy/docker/control-plane.Dockerfile }
+    image: laplacedb/control-plane:dev
+    environment:
+      MIGRATE_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-ldb-dev-postgres}@postgres:5432/laplacedb
+      DATABASE_URL: postgresql://ldb_app:${LDB_APP_PASSWORD:-ldb-dev-app}@postgres:5432/laplacedb
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-only-jwt-secret-change-me-0123456789abcdef}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@laplacedb.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-dev-admin-password}
+      ENGINE_STUB: "false"
+      ENGINE_ADDR: coordinator:50051
+      ENGINE_KEY: ${ENGINE_KEY:-dev-engine-key}
+      ENGINE_PG_HOST: ${PUBLIC_HOST:-localhost}
+      ENGINE_PG_PORT: ${PG_ENGINE_PORT:-15433}
+      CORS_ORIGIN: http://${PUBLIC_HOST:-localhost}:${CONSOLE_PORT:-18080}
+      COOKIE_SECURE: "false"
+      UPLOAD_DIR: /uploads
+    ports: ["${API_PORT:-13000}:3000"]
+    volumes: ["uploads:/uploads"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      coordinator: { condition: service_started }
+
+  console:
+    restart: unless-stopped
+    build:
+      context: ..
+      dockerfile: deploy/docker/console.Dockerfile
+      args: { VITE_GRAFANA_URL: "http://${PUBLIC_HOST:-localhost}:${GRAFANA_PORT:-13001}" }
+    image: laplacedb/console:dev
+    ports: ["${CONSOLE_PORT:-18080}:80"]
+    depends_on: [control-plane]
+
+  prometheus:
+    restart: unless-stopped
+    image: prom/prometheus:latest
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - promdata:/prometheus
+    ports: ["${PROMETHEUS_PORT:-19090}:9090"]
+
+  grafana:
+    restart: unless-stopped
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-dev-grafana}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports: ["${GRAFANA_PORT:-13001}:3000"]
+    depends_on: [prometheus]
+
+volumes:
+  pgdata:
+  uploads:
+  coordinator-data:
+  worker1-data:
+  worker2-data:
+  promdata:
+  grafanadata:

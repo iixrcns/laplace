@@ -1,0 +1,7 @@
+build*/
+**/node_modules
+.git
+control-plane
+console
+docs
+deploy

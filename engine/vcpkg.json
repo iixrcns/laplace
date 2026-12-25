@@ -1,0 +1,5 @@
+{
+  "name": "laplacedb",
+  "version-string": "0.1.0",
+  "dependencies": ["asio", "grpc", "protobuf", "libsodium", "lz4", "zstd", "gtest", "benchmark", "nlohmann-json"]
+}

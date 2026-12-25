@@ -1,0 +1,19 @@
+groups:
+  - name: laplacedb
+    rules:
+      - alert: WorkerDown
+        expr: up{job="workers"} == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations: { summary: "Worker {{ $labels.instance }} is down" }
+      - alert: PrivacyBudgetLow
+        expr: >
+          ldb_budget_remaining_epsilon / (ldb_budget_remaining_epsilon + ldb_budget_spent_epsilon) < 0.1
+        for: 1m
+        labels: { severity: warning }
+        annotations: { summary: "Dataset {{ $labels.dataset }} has less than 10% of its epsilon budget left" }
+      - alert: QueryLatencyP95High
+        expr: histogram_quantile(0.95, sum by (le) (rate(ldb_query_duration_seconds_bucket[5m]))) > 2
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: "p95 query latency above 2 s" }

@@ -1,0 +1,79 @@
+// Worker: coordinator ↔ worker nodes (SPEC §9). Internal to the cluster.
+// Authentication: metadata `x-engine-key` (same shared secret as EngineAdmin).
+syntax = "proto3";
+
+package laplacedb.v1;
+
+service Worker {
+  // Runs the row phase on the given shards. What comes back is bounded but NOT noised
+  // (exec/partial_codec format), the coordinator adds the noise.
+  rpc ExecuteFragment(FragmentRequest) returns (FragmentResponse);
+  // Replaces the worker's catalog (catalog.json content).
+  rpc PushCatalog(CatalogSnapshot) returns (WorkerAck);
+  // Streams shard files (segments, manifest) into the worker's data directory. The first chunk
+  // of each file carries its path. Send manifest.json last: it's what makes the new segments
+  // visible, all at once.
+  rpc PushFiles(stream FileChunk) returns (WorkerAck);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+message WorkerAck {
+  bool ok = 1;
+  string error = 2;
+}
+
+message CatalogSnapshot { string catalog_json = 1; }
+
+message FileChunk {
+  string path = 1;      // relative to the data dir: datasets/<id>/<table>/shard-<n>/<file>; set on first chunk
+  bytes data = 2;
+  bool last = 3;        // last chunk of this file: fsync + rename into place
+}
+
+message HealthRequest {}
+message HealthResponse {
+  string node_id = 1;
+  repeated uint32 shards = 2;   // shards present locally (any dataset)
+  uint64 catalog_datasets = 3;
+}
+
+message ScalarValue {
+  oneof kind {
+    bool is_null = 1;
+    bool bool_value = 2;
+    int64 int_value = 3;
+    double double_value = 4;
+    string string_value = 5;
+    int32 date_days = 6;
+  }
+}
+
+message KeyTuple { repeated ScalarValue values = 1; }
+
+// Bounding parameters, chosen by the coordinator. A worker must not take them from its own
+// catalog: a stale copy would clamp differently from what the noise was calibrated for.
+message AggBounds {
+  double granularity = 1;
+  int64 lower_q = 2;
+  int64 upper_q = 3;
+}
+
+message FragmentRequest {
+  string query_id = 1;
+  uint64 dataset_id = 2;
+  string sql = 3;                 // canonical SELECT text (bound by the worker for schema only)
+  uint32 max_groups = 4;          // k
+  uint32 max_rows = 5;            // m
+  enum Selection { NONE = 0; PUBLIC_DOMAIN = 1; THRESHOLD = 2; }
+  Selection selection = 6;
+  repeated KeyTuple domain = 7;   // PUBLIC_DOMAIN only
+  repeated AggBounds aggs = 8;    // parallel to the bound query's aggregates
+  repeated uint32 shards = 9;
+}
+
+message FragmentResponse {
+  bytes partial = 1;              // exec::encode_partial
+  string sqlstate = 2;            // set on error
+  string message = 3;
+  uint64 rows_scanned = 4;
+}

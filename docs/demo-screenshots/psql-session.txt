@@ -1,0 +1,25 @@
+$ psql "host=… port=15433 user=analyst dbname=hospital"
+
+hospital=> SET laplace.epsilon = 0.1;
+hospital=> SELECT dept, COUNT(*) FROM visits GROUP BY dept;
+SET
+NOTICE:  count(*) [count]: ±90 (95%), ε=0.100000
+NOTICE:  spent ε=0.100000, remaining ε=4.300000
+    dept    | count 
+------------+-------
+ cardiology |    62
+ neurology  |   103
+ oncology   |    72
+ pediatrics |    85
+(4 rows)
+
+
+hospital=> SELECT * FROM visits;
+ERROR:  LDB01: SELECT * would reveal individual records
+HINT:  select aggregates instead, e.g. SELECT COUNT(*) FROM ... GROUP BY ...
+
+hospital=> SET laplace.epsilon = 3;
+hospital=> SELECT dept, COUNT(*) FROM visits GROUP BY dept;
+SET
+ERROR:  LDB03: query cost ε=3.000000 exceeds the auto-approval threshold ε=2.000000; approval request 62b1a240-8257-4ec8-b61e-9612908950b5 created
+HINT:  approval_id=62b1a240-8257-4ec8-b61e-9612908950b5 sql_hash=4c25cc8bcd72185d6e6f8fe813b409a0e2a1bba1740a29343be3999481b93daf; after the DPO approves, run SET laplace.approval = '62b1a240-8257-4ec8-b61e-9612908950b5' and repeat the query

@@ -1,0 +1,286 @@
+// LaplaceDB control-plane metadata schema (description section 8.2 + SPEC section 11 additions).
+// Budgets are integers: epsilon in micro-units (x10^6), delta in pico-units (x10^12).
+// CHECK constraints and the audit_event REVOKE live in the SQL migration (Prisma has no CHECK syntax).
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrgRole {
+  OWNER
+  ANALYST
+  DPO
+
+  @@map("org_role")
+}
+
+enum DatasetStatus {
+  CREATING
+  READY
+  ARCHIVED
+
+  @@map("dataset_status")
+}
+
+enum ImportStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+
+  @@map("import_status")
+}
+
+enum DataType {
+  BOOL
+  INT64
+  FLOAT64
+  STRING
+  DATE
+
+  @@map("data_type")
+}
+
+enum QueryStatus {
+  OK
+  REJECTED
+  ERROR
+
+  @@map("query_status")
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  USED
+  EXPIRED
+
+  @@map("approval_status")
+}
+
+model User {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  email        String    @unique
+  passwordHash String    @map("password_hash")
+  isAdmin      Boolean   @default(false) @map("is_admin")
+  blockedAt    DateTime? @map("blocked_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  memberships      Membership[]
+  grants           DatasetGrant[]    @relation("GrantUser")
+  grantsGiven      DatasetGrant[]    @relation("GrantGrantedBy")
+  apiTokens        ApiToken[]
+  refreshTokens    RefreshToken[]
+  queries          QueryLog[]
+  approvalsAsked   ApprovalRequest[] @relation("ApprovalAnalyst")
+  approvalsDecided ApprovalRequest[] @relation("ApprovalDecider")
+  auditEvents      AuditEvent[]
+
+  @@map("user")
+}
+
+model Organization {
+  id   String @id @default(uuid(7)) @db.Uuid
+  name String
+
+  memberships Membership[]
+  datasets    Dataset[]
+
+  @@map("organization")
+}
+
+model Membership {
+  userId String  @map("user_id") @db.Uuid
+  orgId  String  @map("org_id") @db.Uuid
+  role   OrgRole
+
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@id([userId, orgId, role])
+  @@map("membership")
+}
+
+model Dataset {
+  id                String        @id @default(uuid(7)) @db.Uuid
+  orgId             String        @map("org_id") @db.Uuid
+  engineId          BigInt        @unique @map("engine_id")
+  name              String
+  privacyUnit       String        @map("privacy_unit")
+  epsilonTotalMicro BigInt        @map("epsilon_total_micro")
+  deltaTotalPico    BigInt        @map("delta_total_pico")
+  shardCount        Int           @map("shard_count")
+  floatGranularity  Decimal       @default(0.01) @map("float_granularity") @db.Decimal
+  status            DatasetStatus
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  org       Organization      @relation(fields: [orgId], references: [id])
+  tables    DatasetTable[]
+  policy    Policy?
+  grants    DatasetGrant[]
+  queries   QueryLog[]
+  approvals ApprovalRequest[]
+
+  @@map("dataset")
+}
+
+model DatasetTable {
+  id           String       @id @default(uuid(7)) @db.Uuid
+  datasetId    String       @map("dataset_id") @db.Uuid
+  name         String
+  rowCount     BigInt?      @map("row_count")
+  importStatus ImportStatus @default(PENDING) @map("import_status")
+  sourceUri    String?      @map("source_uri")
+
+  dataset Dataset      @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  columns ColumnMeta[]
+
+  @@unique([datasetId, name])
+  @@map("dataset_table")
+}
+
+model ColumnMeta {
+  id            String   @id @default(uuid(7)) @db.Uuid
+  tableId       String   @map("table_id") @db.Uuid
+  name          String
+  type          DataType
+  isPrivacyUnit Boolean  @default(false) @map("is_privacy_unit")
+  lowerBound    Decimal? @map("lower_bound") @db.Decimal
+  upperBound    Decimal? @map("upper_bound") @db.Decimal
+  publicDomain  Json?    @map("public_domain")
+
+  table DatasetTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@unique([tableId, name])
+  @@map("column_meta")
+}
+
+model Policy {
+  datasetId           String @id @map("dataset_id") @db.Uuid
+  maxEpsilonPerQuery  BigInt @map("max_epsilon_per_query")
+  autoApproveEpsilon  BigInt @map("auto_approve_epsilon")
+  defaultMaxGroups    Int    @default(1) @map("default_max_groups")
+  defaultMaxRows      Int    @default(10) @map("default_max_rows")
+  defaultEpsilonMicro BigInt @map("default_epsilon_micro")
+  defaultDeltaPico    BigInt @default(100000) @map("default_delta_pico") // 1e-7: threshold partition selection needs δ > 0
+  version             Int    @default(1)
+
+  dataset Dataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+
+  @@map("policy")
+}
+
+model DatasetGrant {
+  datasetId String @map("dataset_id") @db.Uuid
+  userId    String @map("user_id") @db.Uuid
+  grantedBy String @map("granted_by") @db.Uuid
+
+  dataset Dataset @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  user    User    @relation("GrantUser", fields: [userId], references: [id], onDelete: Cascade)
+  granter User    @relation("GrantGrantedBy", fields: [grantedBy], references: [id])
+
+  @@id([datasetId, userId])
+  @@map("dataset_grant")
+}
+
+model ApiToken {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  hash      Bytes     @unique
+  name      String
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("api_token")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  hash      Bytes     @unique
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("refresh_token")
+}
+
+model QueryLog {
+  id               String      @id @db.Uuid // same id as in the engine
+  datasetId        String      @map("dataset_id") @db.Uuid
+  userId           String      @map("user_id") @db.Uuid
+  sqlText          String      @map("sql_text")
+  sqlHash          Bytes       @map("sql_hash")
+  epsilonCostMicro BigInt      @default(0) @map("epsilon_cost_micro")
+  status           QueryStatus
+  errorCode        String?     @map("error_code")
+  durationMs       Int?        @map("duration_ms")
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  dataset Dataset @relation(fields: [datasetId], references: [id])
+  user    User    @relation(fields: [userId], references: [id])
+
+  @@index([datasetId, createdAt])
+  @@index([userId, createdAt])
+  @@map("query_log")
+}
+
+model ApprovalRequest {
+  id               String         @id @default(uuid(7)) @db.Uuid
+  datasetId        String         @map("dataset_id") @db.Uuid
+  analystId        String         @map("analyst_id") @db.Uuid
+  decidedBy        String?        @map("decided_by") @db.Uuid
+  sqlText          String         @map("sql_text")
+  sqlHash          Bytes          @map("sql_hash")
+  epsilonCostMicro BigInt         @map("epsilon_cost_micro")
+  deltaCostPico    BigInt         @default(0) @map("delta_cost_pico")
+  status           ApprovalStatus @default(PENDING)
+  comment          String?
+  decidedAt        DateTime?      @map("decided_at") @db.Timestamptz(6)
+  expiresAt        DateTime?      @map("expires_at") @db.Timestamptz(6)
+  createdAt        DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  dataset Dataset @relation(fields: [datasetId], references: [id])
+  analyst User    @relation("ApprovalAnalyst", fields: [analystId], references: [id])
+  decider User?   @relation("ApprovalDecider", fields: [decidedBy], references: [id])
+
+  @@index([datasetId, status])
+  @@map("approval_request")
+}
+
+model AuditEvent {
+  id        BigInt   @id @default(autoincrement())
+  ts        DateTime @default(now()) @db.Timestamptz(6)
+  actorId   String?  @map("actor_id") @db.Uuid
+  action    String
+  datasetId String?  @map("dataset_id") @db.Uuid
+  payload   Json
+  prevHash  Bytes    @map("prev_hash")
+  hash      Bytes
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  @@index([ts])
+  @@map("audit_event")
+}
+
+/// Last engine event seq processed by the control plane (single row, id = 1).
+model EngineCursor {
+  id        Int      @id @default(1)
+  seq       BigInt   @default(0)
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("engine_cursor")
+}

@@ -1,0 +1,9 @@
+**/node_modules
+**/dist
+build*/
+engine
+!engine/proto
+console
+docs
+control-plane/uploads
+control-plane/.env

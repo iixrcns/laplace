@@ -1,0 +1,10 @@
+build*/
+node_modules/
+console/dist/
+control-plane/dist/
+.env
+*.log
+/data/
+engine/compile_commands.json
+.env.*
+!.env.example
